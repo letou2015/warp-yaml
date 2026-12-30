@@ -3110,6 +3110,41 @@ function 生成V2rayN订阅(wg, endpoints = CFG.endpoints, includeIpv6 = false) 
     return b64(te.encode(links.join("\n")));
 }
 
+/**
+ * 生成 NekoBox 订阅正文：sing-box outbound JSON（{"outbounds":[...]}）。
+ * NekoBox 不解析 wireguard:// 分享链接，Clash YAML 解析也不覆盖 wireguard/masque 节点类型，
+ * 但官方支持 sing-box 出站订阅（只解析节点、忽略分流规则）。这里把 AmneziaWG 端点
+ * 输出为标准 WireGuard outbound（无混淆参数，sing-box 不支持 AmneziaWG/MASQUE），
+ * reserved 为 3 字节数组，与 sing-box WireGuard outbound 字段一致。
+ * @param {object} wg AmneziaWG 设备记录
+ * @param {object} [endpoints] 端点配置（缺省用内置 CFG.endpoints）
+ * @param {boolean} [includeIpv6] 是否追加 IPv6 补充端点
+ * @returns {string} JSON 订阅正文
+ */
+function 生成NekoBox订阅(wg, endpoints = CFG.endpoints, includeIpv6 = false) {
+    assertWgPrivateKey(wg.privateKey);
+    const used = new Set();
+    const outbounds = [];
+    expandEndpoints(PROTOCOL_AWG, null, endpoints, includeIpv6).forEach((endpoint, index) => {
+        const name = uniqueNodeName(used, `WARP-WG-${index + 1}`);
+        const fallback = defaultEndpoint(PROTOCOL_AWG, undefined);
+        const target = parseEndpoint(endpoint, fallback.port, fallback);
+        outbounds.push({
+            type: "wireguard",
+            tag: name,
+            server: normalizeEndpointHost(target.ip),
+            server_port: target.port,
+            local_address: [SR_TUNNEL_IP + "/32"],
+            private_key: wg.privateKey,
+            peer_public_key: wg.serverPublicKey || WG_SERVER_PUBLIC_KEY,
+            reserved: wgReserved(wg),
+            mtu: CFG.mtu,
+        });
+    });
+    if (!outbounds.length) throw new Error("nekobox subscription is empty");
+    return JSON.stringify({ outbounds });
+}
+
 /* ---------------------------------------------------------------------------
  * 8.2 VPN Gate 住宅落地：OpenVPN 节点池（仅 mihomo YAML 订阅附带）
  *
@@ -4754,6 +4789,9 @@ async function handleSub(env, url, ua, includeIpv6 = false) {
     const shadowrocket = isShadowrocketUa(ua);
     const v2rayn = String(ua === null || ua === undefined ? "" : ua).toLowerCase().includes("v2rayn")
         || url.searchParams.get("format") === "v2rayn";
+    const nekobox = String(ua === null || ua === undefined ? "" : ua).toLowerCase().includes("nekobox")
+        || url.searchParams.get("format") === "nekobox"
+        || url.searchParams.get("format") === "singbox";
     let body = "";
     try {
         if (shadowrocket) {
@@ -4765,6 +4803,10 @@ async function handleSub(env, url, ua, includeIpv6 = false) {
             // v2rayN 原生格式：只含标准 WireGuard 节点，不请求 VPN Gate 落地池
             const endpoints = await resolveEndpoints(env, ua);
             body = 生成V2rayN订阅(wg, endpoints, includeIpv6);
+        } else if (nekobox) {
+            // NekoBox 原生格式：sing-box outbound JSON，只含标准 WireGuard 节点
+            const endpoints = await resolveEndpoints(env, ua);
+            body = 生成NekoBox订阅(wg, endpoints, includeIpv6);
         } else {
             // YAML 订阅：并行取 VPN Gate 落地节点（库存 + 上游最新版合并）、在线端点配置与
             // 链式落地节点（直读 KV）。三者都永不抛错：落地节点为空时「🏠 落地选择」只剩
@@ -4780,6 +4822,9 @@ async function handleSub(env, url, ua, includeIpv6 = false) {
     } catch {
         // 凭证损坏同样不给提示，避免暴露内部状态
         return subNotFound();
+    }
+    if (nekobox) {
+        return new Response(body, { status: 200, headers: JSON_HEADERS });
     }
     if (shadowrocket || v2rayn) {
         return new Response(body, { status: 200, headers: TEXT_HEADERS });
