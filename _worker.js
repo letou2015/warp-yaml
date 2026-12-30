@@ -3079,6 +3079,37 @@ function 生成Shadowrocket订阅(wg, masque, endpoints = CFG.endpoints, include
     return b64(te.encode(links.join("\n")));
 }
 
+/**
+ * 生成 v2rayN 原生订阅正文：wireguard:// 分享链接列表，整体做标准 Base64。
+ * v2rayN 只认 wireguard://<私钥>@host:port/?publickey=..&address=..&mtu=..&reserved=..#名称，
+ * 不支持 AmneziaWG 混淆与 MASQUE，因此这里只输出 AmneziaWG 端点对应的标准 WireGuard 节点
+ * （同一批端点、去掉混淆参数），MASQUE 与落地节点不包含在内。
+ * @param {object} wg AmneziaWG 设备记录
+ * @param {object} [endpoints] 端点配置（缺省用内置 CFG.endpoints）
+ * @param {boolean} [includeIpv6] 是否追加 IPv6 补充端点
+ * @returns {string} Base64 订阅正文
+ */
+function 生成V2rayN订阅(wg, endpoints = CFG.endpoints, includeIpv6 = false) {
+    assertWgPrivateKey(wg.privateKey);
+    const used = new Set();
+    const links = [];
+    expandEndpoints(PROTOCOL_AWG, null, endpoints, includeIpv6).forEach((endpoint, index) => {
+        const name = uniqueNodeName(used, `WARP-WG-${index + 1}`);
+        const fallback = defaultEndpoint(PROTOCOL_AWG, undefined);
+        const target = parseEndpoint(endpoint, fallback.port, fallback);
+        const query = [
+            `publickey=${encodeURIComponent(wg.serverPublicKey || WG_SERVER_PUBLIC_KEY)}`,
+            `address=${encodeURIComponent(SR_TUNNEL_IP + "/32")}`,
+            `mtu=${CFG.mtu}`,
+            `dns=${encodeURIComponent(CFG.dns.join(","))}`,
+            `reserved=${wgReserved(wg).join(",")}`,
+        ];
+        links.push(`wireguard://${encodeURIComponent(wg.privateKey)}@${srHostPort(target)}/?${query.join("&")}#${encodeURIComponent(name)}`);
+    });
+    if (!links.length) throw new Error("v2rayn subscription is empty");
+    return b64(te.encode(links.join("\n")));
+}
+
 /* ---------------------------------------------------------------------------
  * 8.2 VPN Gate 住宅落地：OpenVPN 节点池（仅 mihomo YAML 订阅附带）
  *
@@ -4717,8 +4748,12 @@ async function handleSub(env, url, ua, includeIpv6 = false) {
     const masque = await kvJson(env, KV_MASQUE);
     if (!wg || !masque) return subNotFound();
 
-    // UA 分流：小火箭返回 wg:// / masque:// 链接的 Base64 列表；其余一律 mihomo YAML
+    // UA 分流：小火箭返回 wg:// / masque:// 链接的 Base64 列表；
+    // v2rayN（UA 含 v2rayn 或 ?format=v2rayn）返回 wireguard:// 链接的 Base64 列表；
+    // 其余一律 mihomo YAML
     const shadowrocket = isShadowrocketUa(ua);
+    const v2rayn = String(ua === null || ua === undefined ? "" : ua).toLowerCase().includes("v2rayn")
+        || url.searchParams.get("format") === "v2rayn";
     let body = "";
     try {
         if (shadowrocket) {
@@ -4726,6 +4761,10 @@ async function handleSub(env, url, ua, includeIpv6 = false) {
             // 但同样实时拉一次 admin/ips.json 决定节点端点
             const endpoints = await resolveEndpoints(env, ua);
             body = 生成Shadowrocket订阅(wg, masque, endpoints, includeIpv6);
+        } else if (v2rayn) {
+            // v2rayN 原生格式：只含标准 WireGuard 节点，不请求 VPN Gate 落地池
+            const endpoints = await resolveEndpoints(env, ua);
+            body = 生成V2rayN订阅(wg, endpoints, includeIpv6);
         } else {
             // YAML 订阅：并行取 VPN Gate 落地节点（库存 + 上游最新版合并）、在线端点配置与
             // 链式落地节点（直读 KV）。三者都永不抛错：落地节点为空时「🏠 落地选择」只剩
@@ -4742,7 +4781,7 @@ async function handleSub(env, url, ua, includeIpv6 = false) {
         // 凭证损坏同样不给提示，避免暴露内部状态
         return subNotFound();
     }
-    if (shadowrocket) {
+    if (shadowrocket || v2rayn) {
         return new Response(body, { status: 200, headers: TEXT_HEADERS });
     }
     return new Response(body, {
